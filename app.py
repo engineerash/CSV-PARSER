@@ -1,4 +1,5 @@
 import io
+import json
 import re
 import zipfile
 from collections import Counter
@@ -7,25 +8,12 @@ import pandas as pd
 import streamlit as st
 
 st.set_page_config(
-    page_title="QRadar Raw Log CSV Parser",
+    page_title="Universal SOC Log Parser",
     page_icon="🛡️",
     layout="wide",
 )
 
-# Dark-mode styling matching a SOC dashboard aesthetic (#0f172a)
-st.markdown(
-    """
-    <style>
-    .stApp {
-        background-color: #0f172a;
-        color: #f8fafc;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-# Regex patterns for supported log formats
+# ---------------- Regexes ----------------
 SYSLOG_STD_RE = re.compile(
     r"^(<\d+>)\s*([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+(.*)$",
     re.DOTALL,
@@ -33,15 +21,129 @@ SYSLOG_STD_RE = re.compile(
 SYSLOG_PRI_RE = re.compile(r"^(<\d+>)(.*)$", re.DOTALL)
 KV_SPACE_RE = re.compile(r'([A-Za-z0-9_.-]+)=("(?:[^"\\]|\\.)*"|\S*)')
 
+IPV4_RE = re.compile(
+    r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b"
+)
+SHA256_RE = re.compile(r"\b[A-Fa-f0-9]{64}\b")
+MD5_RE = re.compile(r"\b[A-Fa-f0-9]{32}\b")
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s\"'<>]+")
+
+SYS_MSG_KEYS = [
+    "RuleName", "UtcTime", "ProcessGuid", "ProcessId", "Image", "FileVersion",
+    "Description", "Product", "Company", "OriginalFileName", "CommandLine",
+    "CurrentDirectory", "User", "LogonGuid", "LogonId", "TerminalSessionId",
+    "IntegrityLevel", "Hashes", "ParentProcessGuid", "ParentProcessId",
+    "ParentImage", "ParentCommandLine", "ParentUser",
+    "SourceProcessGUID", "SourceProcessId", "SourceThreadId", "SourceImage",
+    "TargetProcessGUID", "TargetProcessId", "TargetImage", "GrantedAccess",
+    "CallTrace", "SourceUser", "TargetUser",
+    "TargetFilename", "CreationUtcTime", "TargetObject", "Details",
+    "DestinationHostname", "DestinationIp", "DestinationPort", "DestinationPortName",
+    "SourceIp", "SourceHostname", "SourcePort", "Protocol", "Initiated",
+    "QueryName", "QueryStatus", "QueryResults", "PipeName", "ImageLoaded",
+    "Signed", "Signature",
+]
+SYS_MSG_RE = re.compile(
+    r"\b("
+    + "|".join(SYS_MSG_KEYS)
+    + r"):\s*(.*?)(?=\s+(?:"
+    + "|".join(SYS_MSG_KEYS)
+    + r"):|$)"
+)
+
+TRIAGE_COLS = [
+    "row_num",
+    "detected_log_source",
+    "timestamp",
+    "host",
+    "user",
+    "src_ip",
+    "dst_ip",
+    "process",
+    "parent_process",
+    "target_process",
+    "command_line",
+    "action",
+    "severity",
+    "rule_or_event",
+    "url_or_domain_or_subj",
+    "file_or_object",
+    "indicator",
+]
+
+FIELD_ALIASES = {
+    "timestamp": [
+        "timestamp", "@timestamp", "time", "date-time", "eventtime",
+        "utc_time", "created_at", "syslog_timestamp",
+    ],
+    "host": [
+        "host", "hostname", "computer", "computername", "devname",
+        "device_name", "agent_hostname", "endpoint_name", "syslog_host",
+    ],
+    "user": [
+        "user", "username", "user_name", "account_name", "actor",
+        "initiator", "recipient-address", "src_user", "source_user",
+    ],
+    "src_ip": [
+        "src_ip", "srcip", "source_ip", "client_ip", "clientip",
+        "c-ip", "ip_address", "remote_ip",
+    ],
+    "dst_ip": [
+        "dst_ip", "dstip", "dest_ip", "destination_ip", "server-ip",
+        "target_ip", "remote_addr",
+    ],
+    "process": [
+        "process", "process_name", "image", "source_image", "app_name",
+        "executable", "processpath",
+    ],
+    "parent_process": [
+        "parent_process", "parent_image", "parentprocessname",
+        "parent_command_line",
+    ],
+    "target_process": [
+        "target_process", "target_image", "targetprocessname",
+    ],
+    "command_line": [
+        "command_line", "cmdline", "commandline", "process_command_line", "cmd",
+    ],
+    "action": [
+        "action", "verdict", "disposition", "decision", "event-id",
+        "event_action", "result", "status",
+    ],
+    "severity": [
+        "severity", "level", "risk_level", "priority", "criticality",
+    ],
+    "rule_or_event": [
+        "rule_name", "rulename", "rule_id", "signature", "detection_name",
+        "eventid", "eventtype", "policy_name", "operation",
+    ],
+    "url_or_domain_or_subj": [
+        "url", "request_url", "requesturl", "uri", "qname", "domain",
+        "r-dns", "message-subject", "subject",
+    ],
+    "file_or_object": [
+        "file_name", "filename", "file_path", "filepath", "target_filename",
+        "object_name", "target_object",
+    ],
+    "indicator": [
+        "sha256", "file_hash", "md5", "hashes", "ipaddr",
+        "sender-address", "cve", "ioc",
+    ],
+}
+
+
+# ---------------- Helpers ----------------
+def clean_name(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(name)).strip("_") or "UNKNOWN"
+
 
 def detect_raw_column(df: pd.DataFrame) -> str:
-    """Auto-select the most likely raw payload column."""
-    candidates = ["raw_event", "payload", "raw", "message", "event", "log"]
-    lower_map = {c.lower(): c for c in df.columns}
-    for cand in candidates:
-        if cand in lower_map:
-            return lower_map[cand]
-    # Fallback: column with the highest average string length
+    for cand in ["raw_event", "payload", "raw", "message", "event", "log", "raw_log"]:
+        for c in df.columns:
+            if c.lower() == cand:
+                return c
     avg_lens = {
         c: df[c].dropna().astype(str).str.len().mean() if df[c].notna().any() else 0
         for c in df.columns
@@ -49,126 +151,283 @@ def detect_raw_column(df: pd.DataFrame) -> str:
     return max(avg_lens, key=avg_lens.get)
 
 
-def parse_windows_message(msg: str) -> dict:
-    """Optionally extract common nested fields from Windows Security/Sysmon Message text."""
-    extracted = {}
+def flatten_dict(d: dict, prefix: str = "", sep: str = "_") -> dict:
+    out: dict = {}
+    for k, v in d.items():
+        key = f"{prefix}{sep}{k}" if prefix else str(k)
+        if isinstance(v, dict):
+            out.update(flatten_dict(v, key, sep=sep))
+        elif isinstance(v, list):
+            out[key] = " | ".join(str(x) for x in v)
+        else:
+            out[key] = v
+    return out
+
+
+def first_present(flat_lower: dict, aliases: list[str]):
+    for a in aliases:
+        v = flat_lower.get(a.lower())
+        if v is not None and str(v).strip() not in ("", "None", "nan", "-"):
+            return v
+    return None
+
+
+def extract_iocs(text: str) -> dict:
+    out: dict = {}
+    sha256s = list(dict.fromkeys(SHA256_RE.findall(text)))
+    md5s = list(dict.fromkeys(MD5_RE.findall(text)))
+    ips = list(dict.fromkeys(IPV4_RE.findall(text)))
+    emails = list(dict.fromkeys(EMAIL_RE.findall(text)))
+    cves = list(dict.fromkeys(m.upper() for m in CVE_RE.findall(text)))
+    urls = list(dict.fromkeys(URL_RE.findall(text)))
+    if sha256s:
+        out["ioc_sha256"] = ", ".join(sha256s[:10])
+    if md5s:
+        out["ioc_md5"] = ", ".join(md5s[:10])
+    if ips:
+        out["ioc_ips"] = ", ".join(ips[:20])
+    if emails:
+        out["ioc_emails"] = ", ".join(emails[:15])
+    if cves:
+        out["ioc_cves"] = ", ".join(cves[:15])
+    if urls:
+        out["ioc_urls"] = ", ".join(urls[:10])
+    return out
+
+
+def extract_windows_details(msg: str) -> dict:
+    out: dict = {}
     if not msg:
-        return extracted
-    patterns = {
-        "msg_account_name": r"Account Name:\s*([^\r\n]+?)(?:\s{2,}|Account Domain:|$)",
-        "msg_account_domain": r"Account Domain:\s*([^\r\n]+?)(?:\s{2,}|Logon ID:|$)",
-        "msg_logon_id": r"Logon ID:\s*(0x[0-9a-fA-F]+)",
-        "msg_object_name": r"Object Name:\s*([^\r\n]+?)(?:\s{2,}|Handle ID:|$)",
-        "msg_object_type": r"Object Type:\s*([^\r\n]+?)(?:\s{2,}|Object Name:|$)",
-        "msg_process_name": r"Process Name:\s*([^\r\n]+?)(?:\s{2,}|Access Request|$)",
-        "msg_process_id": r"Process ID:\s*(0x[0-9a-fA-F]+|\d+)",
+        return out
+    for m in SYS_MSG_RE.finditer(msg):
+        k, v = f"win_{m.group(1)}", m.group(2).strip()
+        if v and v != "-":
+            out[k] = v
+
+    sec_patterns = {
+        "win_AccountName": r"Account Name:\s*([^\r\n]+?)(?:\s{2,}|Account Domain:|$)",
+        "win_AccountDomain": r"Account Domain:\s*([^\r\n]+?)(?:\s{2,}|Logon ID:|$)",
+        "win_LogonId": r"Logon ID:\s*(0x[0-9a-fA-F]+)",
+        "win_ObjectName": r"Object Name:\s*([^\r\n]+?)(?:\s{2,}|Handle ID:|$)",
+        "win_ObjectType": r"Object Type:\s*([^\r\n]+?)(?:\s{2,}|Object Name:|$)",
+        "win_ProcessName": r"Process Name:\s*([^\r\n]+?)(?:\s{2,}|Access Request|$)",
+        "win_ProcessId": r"Process ID:\s*(0x[0-9a-fA-F]+|\d+)",
+        "win_IpAddress": r"Source Network Address:\s*([^\s]+)|Ip Address:\s*([^\s]+)",
     }
-    for key, pat in patterns.items():
+    for k, pat in sec_patterns.items():
         m = re.search(pat, msg)
-        if m:
-            extracted[key] = m.group(1).strip()
-    return extracted
+        if m and k not in out:
+            val = next((g for g in m.groups() if g), "").strip()
+            if val and val != "-":
+                out[k] = val
+    return out
 
 
-def parse_single_row(raw_text: str, parse_nested_win_msg: bool = False) -> tuple[str, dict]:
-    """Parse one raw log event and return (detected_log_source, parsed_dict)."""
-    s = str(raw_text).strip() if pd.notna(raw_text) else ""
-    parsed: dict = {}
+def extract_exchange_details(d: dict) -> dict:
+    out: dict = {}
+    custom = d.get("custom-data", "")
+    if custom:
+        for item in custom.split(";"):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                k = re.sub(r"^S:", "", k.strip())
+                if k in {
+                    "E2ELatency",
+                    "DeliveryPriority",
+                    "OriginalFromAddress",
+                    "RequiredTlsAuthLevel",
+                    "IsSmtpResponseFromExternalServer",
+                }:
+                    out[f"exch_{k}"] = v.strip()
+    msg_info = d.get("message-info", "")
+    if msg_info:
+        agents = re.findall(r"([A-Za-z0-9_-]+ Agent)=([0-9.]+)", msg_info)
+        if agents:
+            out["exch_agents"] = ", ".join(f"{a}({t})" for a, t in agents)
+    return out
 
-    if not s:
-        return "EMPTY", parsed
 
-    # 1. Tab-separated key=value (MicrosoftExchange, WindowsLog / Sysmon, etc.)
-    if "\t" in s:
-        m = SYSLOG_STD_RE.match(s)
-        if m:
-            parsed["syslog_priority"] = m.group(1)
-            parsed["syslog_timestamp"] = m.group(2)
-            parsed["syslog_host"] = m.group(3)
-            body = m.group(4)
-        else:
-            body = s
+def classify_and_normalize_flat(flat: dict, source_hint: str, raw_text: str) -> tuple[str, dict, dict]:
+    flat_lower = {str(k).lower(): v for k, v in flat.items()}
+    blob = (source_hint + " " + " ".join(f"{k}={v}" for k, v in list(flat_lower.items())[:50])).lower()
 
-        extras = []
-        for token in body.split("\t"):
-            token = token.strip()
-            if not token:
-                continue
-            if "=" in token:
-                k, v = token.split("=", 1)
-                k, v = k.strip(), v.strip()
-                if k in parsed and parsed[k] != v:
-                    parsed[f"{k}_extra"] = v
-                else:
-                    parsed[k] = v
-            else:
-                extras.append(token)
-
-        if extras:
-            parsed["unparsed_parts"] = " | ".join(extras)
-
-        # Determine log source name
-        agent = parsed.get("AgentDevice")
-        if agent == "WindowsLog" and parsed.get("AgentLogFile"):
-            log_source = f"WindowsLog_{parsed['AgentLogFile']}"
-            if parse_nested_win_msg and "Message" in parsed:
-                parsed.update(parse_windows_message(parsed["Message"]))
-        elif agent:
-            log_source = agent
-        else:
-            log_source = "Tab_KV_Unknown"
-
-        return re.sub(r"[^A-Za-z0-9_.-]", "_", log_source), parsed
-
-    # 2. Space-separated key=value (FortiGate, PAN-OS syslog KV, etc.)
-    m_pri = SYSLOG_PRI_RE.match(s)
-    if m_pri:
-        parsed["syslog_priority"] = m_pri.group(1)
-        rest = m_pri.group(2).strip()
+    if any(t in blob for t in ["dlp", "data_loss", "classification", "quarantine", "match_count", "sensitive_type"]):
+        src = "DLP"
+    elif any(t in blob for t in ["crowdstrike", "falcon", "cortex", "xdr", "sentinelone", "defender_edr", "detectname", "mitre"]):
+        src = "EDR"
+    elif any(t in blob for t in ["signin", "sign-in", "entra", "aad", "conditionalaccess", "4624", "4625", "4720", "4732", "okta", "ping", "mfa"]):
+        src = "IAM_Auth"
+    elif any(t in blob for t in ["vpn", "anyconnect", "globalprotect", "forticlient", "nac", "radius", "tunnel"]):
+        src = "VPN_NAC"
+    elif any(t in blob for t in ["cyberark", "beyondtrust", "pam", "vault", "privileged"]):
+        src = "PAM"
+    elif any(t in blob for t in ["waf", "imperva", "incapsula", "modsecurity", "requesturl", "ruleid"]):
+        src = "WAF"
+    elif any(t in blob for t in ["proxy", "zscaler", "bluecoat", "squid", "r-dns", "cs-uri"]):
+        src = "Proxy"
+    elif any(t in blob for t in ["nessus", "tenable", "qualys", "cve-", "cvss", "plugin_id"]):
+        src = "Vuln_Scanner"
+    elif "devid" in flat_lower or "devname" in flat_lower:
+        subtype = flat_lower.get("subtype") or flat_lower.get("type") or "log"
+        src = f"FortiGate_{subtype}"
     else:
-        rest = s
+        src = "JSON_or_KV"
 
-    kv_matches = list(KV_SPACE_RE.finditer(rest))
+    norm = {col: first_present(flat_lower, aliases) for col, aliases in FIELD_ALIASES.items()}
+    iocs = extract_iocs(raw_text)
+    if not norm.get("indicator"):
+        norm["indicator"] = (
+            iocs.get("ioc_sha256")
+            or iocs.get("ioc_md5")
+            or iocs.get("ioc_cves")
+            or iocs.get("ioc_ips")
+        )
+    return clean_name(src), norm, {**flat, **iocs}
+
+
+def parse_event(raw_val, source_hint: str = "") -> tuple[str, dict, dict]:
+    s = str(raw_val).strip() if pd.notna(raw_val) else ""
+    if not s:
+        return "EMPTY", {}, {}
+
+    fields: dict = {}
+    body = s
+
+    # 1. JSON logs (EDR, DLP, WAF, Cloud/Entra, etc.)
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            obj = json.loads(s)
+            flat = flatten_dict(obj)
+            return classify_and_normalize_flat(flat, source_hint, s)
+        except Exception:
+            pass
+
+    # Syslog header check
+    m_std = SYSLOG_STD_RE.match(s)
+    if m_std:
+        fields["syslog_priority"] = m_std.group(1)
+        fields["syslog_timestamp"] = m_std.group(2)
+        fields["syslog_host"] = m_std.group(3)
+        body = m_std.group(4)
+    else:
+        m_pri = SYSLOG_PRI_RE.match(s)
+        if m_pri:
+            fields["syslog_priority"] = m_pri.group(1)
+            body = m_pri.group(2).strip()
+
+    # 2. Tab-separated KV (Exchange / WindowsLog / QRadar agents)
+    if "\t" in body:
+        for tok in body.split("\t"):
+            tok = tok.strip()
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                k, v = k.strip(), v.strip()
+                fields[f"{k}_extra" if k in fields and fields[k] != v else k] = v
+
+        agent = fields.get("AgentDevice", "")
+        if agent == "MicrosoftExchange":
+            fields.update(extract_exchange_details(fields))
+            norm = {
+                "timestamp": fields.get("date-time") or fields.get("syslog_timestamp"),
+                "host": fields.get("syslog_host") or fields.get("server-hostname"),
+                "user": fields.get("recipient-address"),
+                "src_ip": fields.get("client-ip"),
+                "dst_ip": fields.get("server-ip"),
+                "action": fields.get("event-id"),
+                "rule_or_event": fields.get("source"),
+                "url_or_domain_or_subj": fields.get("message-subject"),
+                "indicator": fields.get("sender-address"),
+            }
+            return "Exchange_Mail", norm, {**fields, **extract_iocs(s)}
+
+        if agent == "WindowsLog":
+            msg = fields.get("Message", "")
+            win = extract_windows_details(msg)
+            fields.update(win)
+            src_name = f"Windows_{fields.get('AgentLogFile', 'Log')}"
+            norm = {
+                "timestamp": win.get("win_UtcTime") or fields.get("syslog_timestamp"),
+                "host": fields.get("Computer") or fields.get("syslog_host"),
+                "user": (
+                    win.get("win_SourceUser")
+                    or win.get("win_AccountName")
+                    or win.get("win_User")
+                    or fields.get("User")
+                ),
+                "src_ip": win.get("win_SourceIp") or win.get("win_IpAddress"),
+                "dst_ip": win.get("win_DestinationIp"),
+                "process": win.get("win_SourceImage") or win.get("win_Image") or win.get("win_ProcessName"),
+                "parent_process": win.get("win_ParentImage"),
+                "target_process": win.get("win_TargetImage"),
+                "command_line": win.get("win_CommandLine") or win.get("win_ParentCommandLine"),
+                "action": fields.get("Keywords") or fields.get("Level"),
+                "severity": fields.get("Level"),
+                "rule_or_event": f"EID_{fields.get('EventID', '')} {win.get('win_RuleName', '')}".strip(),
+                "url_or_domain_or_subj": win.get("win_QueryName"),
+                "file_or_object": (
+                    win.get("win_TargetFilename")
+                    or win.get("win_ObjectName")
+                    or win.get("win_TargetObject")
+                ),
+                "indicator": win.get("win_Hashes"),
+            }
+            return clean_name(src_name), norm, {**fields, **extract_iocs(s)}
+
+    # 3. Space-separated KV (FortiGate, WAF, Proxy, EDR KV)
+    kv_matches = list(KV_SPACE_RE.finditer(body))
     if len(kv_matches) >= 3:
         for m in kv_matches:
-            k = m.group(1).strip()
-            v = m.group(2)
+            k, v = m.group(1).strip(), m.group(2)
             if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
                 v = v[1:-1]
-            if k in parsed and parsed[k] != v:
-                parsed[f"{k}_extra"] = v
-            else:
-                parsed[k] = v
+            fields[f"{k}_extra" if k in fields and fields[k] != v else k] = v
+        return classify_and_normalize_flat(fields, source_hint, s)
 
-        # Identify FortiGate vs generic KV
-        if "devid" in parsed or "devname" in parsed:
-            subtype = parsed.get("subtype", parsed.get("type", "log"))
-            log_source = f"FortiGate_{subtype}"
-        else:
-            log_source = "Space_KV_Log"
+    # 4. Linux / Syslog / Unstructured fallback
+    m_svc = re.match(r"^([A-Za-z0-9_.-]+)(?:\[(\d+)\])?:\s*(.*)$", body)
+    if m_svc:
+        fields["linux_service"] = m_svc.group(1)
+        if m_svc.group(2):
+            fields["linux_pid"] = m_svc.group(2)
+        msg = m_svc.group(3)
+        fields["linux_message"] = msg
+        ip_m = re.search(r"\b(?:from|rhost=)(\d{1,3}(?:\.\d{1,3}){3})\b", msg)
+        if ip_m:
+            fields["linux_src_ip"] = ip_m.group(1)
+        user_m = re.search(r"\b(?:user|for invalid user|for)\s+([A-Za-z0-9_.-]+)\b", msg)
+        if user_m:
+            fields["linux_user"] = user_m.group(1)
+        cmd_m = re.search(r"COMMAND=(.+)$", msg)
+        if cmd_m:
+            fields["linux_sudo_cmd"] = cmd_m.group(1).strip()
 
-        return re.sub(r"[^A-Za-z0-9_.-]", "_", log_source), parsed
-
-    # 3. Fallback for unstructured lines
-    parsed["unparsed_raw"] = s
-    return "UNKNOWN", parsed
+    iocs = extract_iocs(s)
+    fields.update(iocs)
+    norm = {
+        "timestamp": fields.get("syslog_timestamp"),
+        "host": fields.get("syslog_host"),
+        "user": fields.get("linux_user"),
+        "src_ip": fields.get("linux_src_ip"),
+        "process": fields.get("linux_service"),
+        "command_line": fields.get("linux_sudo_cmd"),
+        "url_or_domain_or_subj": fields.get("linux_message") or body[:500],
+        "indicator": iocs.get("ioc_sha256") or iocs.get("ioc_ips") or iocs.get("ioc_urls"),
+    }
+    return "Linux_or_Raw", norm, fields
 
 
 def sanitize_sheet_name(name: str, existing: set[str]) -> str:
-    """Create a unique, Excel-safe sheet name (<= 31 chars)."""
     clean = re.sub(r"[^A-Za-z0-9_]", "_", name)[:31] or "Sheet"
-    candidate = clean
-    i = 1
-    while candidate in existing:
+    cand, i = clean, 1
+    while cand in existing:
         suffix = f"_{i}"
-        candidate = f"{clean[:31 - len(suffix)]}{suffix}"
+        cand = f"{clean[:31 - len(suffix)]}{suffix}"
         i += 1
-    existing.add(candidate)
-    return candidate
+    existing.add(cand)
+    return cand
 
 
 def cap_excel_cells(df: pd.DataFrame) -> pd.DataFrame:
-    """Truncate any cell exceeding Excel's 32,767-character limit."""
     out = df.copy()
     for col in out.columns:
         if out[col].dtype == object:
@@ -179,67 +438,64 @@ def cap_excel_cells(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------- UI ----------------
-st.title("🛡️ QRadar Raw Log CSV Parser")
+st.title("🛡️ Universal SOC Multi-Source Log Parser")
 st.caption(
-    "Upload a CSV containing raw QRadar events (`raw_event` or `payload`). "
-    "Events are automatically detected, split by log source, and exported as clean CSVs or an Excel workbook."
+    "Parses CSVs with raw QRadar payloads across Windows/Sysmon, EDR, DLP, Exchange, "
+    "WAF, Proxy, Firewall, IAM, VPN, PAM, Vuln Scanners, Linux, JSON, and fallback IOCs."
 )
 
-uploaded_file = st.file_uploader("Upload raw CSV file", type=["csv"])
-
-if uploaded_file is not None:
+uploaded = st.file_uploader("Upload raw CSV", type=["csv"])
+if uploaded:
     try:
-        df_in = pd.read_csv(uploaded_file, encoding="utf-8-sig")
+        df_in = pd.read_csv(uploaded, encoding="utf-8-sig")
     except UnicodeDecodeError:
-        uploaded_file.seek(0)
-        df_in = pd.read_csv(uploaded_file, encoding="latin-1")
+        uploaded.seek(0)
+        df_in = pd.read_csv(uploaded, encoding="latin-1")
 
-    st.success(f"Loaded **{len(df_in):,}** rows × **{len(df_in.columns)}** columns")
+    default_raw = detect_raw_column(df_in)
+    raw_col = st.selectbox(
+        "Raw payload column",
+        list(df_in.columns),
+        index=list(df_in.columns).index(default_raw),
+    )
+    hint_col = st.selectbox(
+        "Optional source_type / log_source hint column",
+        ["<None>"] + list(df_in.columns),
+    )
 
-    col1, col2, col3 = st.columns([2, 1, 1])
-    with col1:
-        default_raw = detect_raw_column(df_in)
-        raw_col = st.selectbox(
-            "Select the column containing raw log data",
-            options=list(df_in.columns),
-            index=list(df_in.columns).index(default_raw),
-        )
-    with col2:
-        keep_orig_cols = st.checkbox("Keep original CSV columns", value=True)
-    with col3:
-        parse_win_msg = st.checkbox("Extract Windows `Message` fields", value=False)
-
-    if st.button("Parse Log Sources", type="primary"):
+    if st.button("Parse All Log Sources", type="primary"):
         grouped: dict[str, list[dict]] = {}
-        all_rows: list[dict] = []
-        source_counts = Counter()
+        norm_rows: list[dict] = []
+        counts = Counter()
 
-        other_cols = [c for c in df_in.columns if c != raw_col]
+        for idx, r in df_in.iterrows():
+            hint = str(r[hint_col]) if hint_col != "<None>" and pd.notna(r[hint_col]) else ""
+            src, norm, detail = parse_event(r[raw_col], source_hint=hint)
+            base_norm = {"row_num": idx + 1, "detected_log_source": src, **norm}
+            norm_rows.append(base_norm)
+            counts[src] += 1
 
-        with st.spinner("Parsing events..."):
-            for idx, r in df_in.iterrows():
-                base: dict = {"row_num": idx + 1}
-                if keep_orig_cols:
-                    for c in other_cols:
-                        base[c] = r[c]
-
-                log_src, parsed_fields = parse_single_row(
-                    r[raw_col], parse_nested_win_msg=parse_win_msg
-                )
-                row_out = {**base, "detected_log_source": log_src, **parsed_fields}
-                source_counts[log_src] += 1
-                grouped.setdefault(log_src, []).append(row_out)
-                all_rows.append(row_out)
+            row_out = {col: base_norm.get(col) for col in TRIAGE_COLS}
+            for k, v in detail.items():
+                if k not in row_out:
+                    row_out[k] = v
+            grouped.setdefault(src, []).append(row_out)
 
         st.subheader("Detected Log Sources")
         summary_df = pd.DataFrame(
-            [{"log_source": k, "event_count": v} for k, v in source_counts.most_common()]
+            [{"log_source": k, "events": v} for k, v in counts.most_common()]
         )
         st.dataframe(summary_df, use_container_width=True)
 
-        # Build ZIP of individual CSVs
+        norm_df = pd.DataFrame(norm_rows)
+
+        # ZIP of per-source CSVs + Normalized_Summary.csv
         zip_buf = io.BytesIO()
         with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "Normalized_Summary.csv",
+                norm_df.to_csv(index=False, encoding="utf-8-sig"),
+            )
             for src, rows in grouped.items():
                 src_df = pd.DataFrame(rows).dropna(axis=1, how="all")
                 zf.writestr(
@@ -248,16 +504,19 @@ if uploaded_file is not None:
                 )
         zip_buf.seek(0)
 
-        # Build multi-sheet Excel workbook
+        # Multi-sheet Excel workbook
         xlsx_buf = io.BytesIO()
         used_sheets: set[str] = set()
         with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
             summary_df.to_excel(
-                writer, sheet_name=sanitize_sheet_name("Summary", used_sheets), index=False
+                writer,
+                sheet_name=sanitize_sheet_name("Summary", used_sheets),
+                index=False,
             )
-            all_df = cap_excel_cells(pd.DataFrame(all_rows))
-            all_df.to_excel(
-                writer, sheet_name=sanitize_sheet_name("All_Events", used_sheets), index=False
+            cap_excel_cells(norm_df).to_excel(
+                writer,
+                sheet_name=sanitize_sheet_name("Normalized", used_sheets),
+                index=False,
             )
             for src, rows in grouped.items():
                 src_df = cap_excel_cells(pd.DataFrame(rows).dropna(axis=1, how="all"))
@@ -268,26 +527,23 @@ if uploaded_file is not None:
                 )
         xlsx_buf.seek(0)
 
-        dl1, dl2 = st.columns(2)
-        with dl1:
+        d1, d2 = st.columns(2)
+        with d1:
             st.download_button(
-                "📦 Download All Log Sources (ZIP of CSVs)",
+                "📦 Download All Sources (ZIP of CSVs)",
                 data=zip_buf,
-                file_name="parsed_log_sources.zip",
+                file_name="soc_parsed_sources.zip",
                 mime="application/zip",
                 use_container_width=True,
             )
-        with dl2:
+        with d2:
             st.download_button(
-                "📊 Download Combined Excel (.xlsx)",
+                "📊 Download Workbook (.xlsx)",
                 data=xlsx_buf,
-                file_name="parsed_log_sources.xlsx",
+                file_name="soc_parsed_sources.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
             )
-
-        st.divider()
-        st.subheader("Preview & Individual Downloads")
 
         tabs = st.tabs([f"{src} ({len(rows)})" for src, rows in grouped.items()])
         for tab, (src, rows) in zip(tabs, grouped.items()):
