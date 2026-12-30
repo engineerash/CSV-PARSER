@@ -13,6 +13,18 @@ st.set_page_config(
     layout="wide",
 )
 
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background-color: #0f172a;
+        color: #f8fafc;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 # ---------------- Regexes ----------------
 SYSLOG_STD_RE = re.compile(
     r"^(<\d+>)\s*([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+(.*)$",
@@ -453,15 +465,20 @@ if uploaded:
         df_in = pd.read_csv(uploaded, encoding="latin-1")
 
     default_raw = detect_raw_column(df_in)
-    raw_col = st.selectbox(
-        "Raw payload column",
-        list(df_in.columns),
-        index=list(df_in.columns).index(default_raw),
-    )
-    hint_col = st.selectbox(
-        "Optional source_type / log_source hint column",
-        ["<None>"] + list(df_in.columns),
-    )
+    c1, c2, c3 = st.columns([2, 2, 1])
+    with c1:
+        raw_col = st.selectbox(
+            "Raw payload column",
+            list(df_in.columns),
+            index=list(df_in.columns).index(default_raw),
+        )
+    with c2:
+        hint_col = st.selectbox(
+            "Optional source_type / log_source hint column",
+            ["<None>"] + list(df_in.columns),
+        )
+    with c3:
+        include_raw = st.checkbox("Include raw_data on every row", value=True)
 
     if st.button("Parse All Log Sources", type="primary"):
         grouped: dict[str, list[dict]] = {}
@@ -469,9 +486,14 @@ if uploaded:
         counts = Counter()
 
         for idx, r in df_in.iterrows():
+            raw_val = r[raw_col]
+            raw_str = "" if pd.isna(raw_val) else str(raw_val)
             hint = str(r[hint_col]) if hint_col != "<None>" and pd.notna(r[hint_col]) else ""
-            src, norm, detail = parse_event(r[raw_col], source_hint=hint)
+            src, norm, detail = parse_event(raw_val, source_hint=hint)
+
             base_norm = {"row_num": idx + 1, "detected_log_source": src, **norm}
+            if include_raw:
+                base_norm["raw_data"] = raw_str
             norm_rows.append(base_norm)
             counts[src] += 1
 
@@ -479,6 +501,8 @@ if uploaded:
             for k, v in detail.items():
                 if k not in row_out:
                     row_out[k] = v
+            if include_raw:
+                row_out["raw_data"] = raw_str
             grouped.setdefault(src, []).append(row_out)
 
         st.subheader("Detected Log Sources")
