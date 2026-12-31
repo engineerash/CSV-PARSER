@@ -21,6 +21,9 @@ st.markdown(
         background-color: #0f172a;
         color: #f8fafc;
     }
+    div[data-baseweb="popover"] ul {
+        max-width: 720px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -168,6 +171,18 @@ FIELD_ALIASES = {
 # ---------------- Helpers ----------------
 def clean_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", str(name)).strip("_") or "UNKNOWN"
+
+
+def format_col_label(col: str, max_len: int = 60) -> str:
+    s = re.sub(r"\s+", " ", str(col)).strip()
+    return s if len(s) <= max_len else f"{s[: max_len - 3]}..."
+
+
+def looks_like_headerless_csv(df: pd.DataFrame) -> bool:
+    if len(df.columns) != 1:
+        return False
+    col_name = str(df.columns[0]).strip()
+    return len(col_name) > 80 or col_name.startswith(("{", "<")) or "LEEF:" in col_name
 
 
 def read_csv_safely(uploaded_file) -> pd.DataFrame:
@@ -381,8 +396,12 @@ def classify_and_normalize_flat(flat: dict, source_hint: str, raw_text: str) -> 
     flat_lower = {str(k).lower(): v for k, v in flat.items()}
     blob = (source_hint + " " + " ".join(f"{k}={v}" for k, v in list(flat_lower.items())[:80])).lower()
 
-    # OCI / Oracle Cloud WAF & Load Balancer logs
-    if "oraclecloud" in blob or "oracle_compartmentid" in flat_lower or "data_lbstatuscode" in flat_lower or "waf" in blob and "oracle" in blob:
+    if (
+        "oraclecloud" in blob
+        or "oracle_compartmentid" in flat_lower
+        or "data_lbstatuscode" in flat_lower
+        or ("waf" in blob and "oracle" in blob)
+    ):
         src = "OCI_WAF_LB"
     elif any(t in blob for t in ["dlp", "data_loss", "classification", "quarantine", "match_count", "sensitive_type"]):
         src = "DLP"
@@ -410,7 +429,6 @@ def classify_and_normalize_flat(flat: dict, source_hint: str, raw_text: str) -> 
 
     norm = {col: first_present(flat_lower, aliases) for col, aliases in FIELD_ALIASES.items()}
 
-    # Strip port from OCI clientAddr / backendAddr when populating src_ip / dst_ip
     for ip_key in ("src_ip", "dst_ip"):
         val = norm.get(ip_key)
         if isinstance(val, str) and ":" in val and val.count(":") == 1:
@@ -435,7 +453,6 @@ def parse_event(raw_val, source_hint: str = "") -> tuple[str, dict, dict]:
     fields: dict = {}
     body = s
 
-    # 1. JSON logs (OCI WAF / LB, EDR, DLP, Cloud/Entra, etc.)
     if s.startswith("{") and s.endswith("}"):
         try:
             obj = json.loads(s)
@@ -444,7 +461,6 @@ def parse_event(raw_val, source_hint: str = "") -> tuple[str, dict, dict]:
         except Exception:
             pass
 
-    # Syslog header check
     m_std = SYSLOG_STD_RE.match(s)
     if m_std:
         fields["syslog_priority"] = m_std.group(1)
@@ -457,7 +473,6 @@ def parse_event(raw_val, source_hint: str = "") -> tuple[str, dict, dict]:
             fields["syslog_priority"] = m_pri.group(1)
             body = m_pri.group(2).strip()
 
-    # LEEF header check (supports optional prefix like "nginxext online_access: LEEF:...")
     m_leef = LEEF_HDR_RE.match(body)
     if m_leef:
         fields["leef_version"] = m_leef.group(1)
@@ -467,7 +482,6 @@ def parse_event(raw_val, source_hint: str = "") -> tuple[str, dict, dict]:
         fields["leef_event_id"] = m_leef.group(5)
         body = m_leef.group(6)
 
-    # Nginx error/connection log check
     m_ng_err = NGINX_ERR_RE.search(body)
     if m_ng_err:
         fields["nginx_level"] = m_ng_err.group(1)
@@ -492,7 +506,6 @@ def parse_event(raw_val, source_hint: str = "") -> tuple[str, dict, dict]:
         }
         return "Nginx_Error", norm, fields
 
-    # 2. Delimiter-aware KV parsing (Tab / Pipe / Comma / Space)
     kv_fields = parse_kv_tokens(body)
     if kv_fields:
         for k, v in kv_fields.items():
@@ -551,7 +564,6 @@ def parse_event(raw_val, source_hint: str = "") -> tuple[str, dict, dict]:
 
         return classify_and_normalize_flat(fields, source_hint, s)
 
-    # 3. Linux / Syslog / Unstructured fallback
     m_svc = re.match(r"^([A-Za-z0-9_.-]+)(?:\[(\d+)\])?:\s*(.*)$", body)
     if m_svc:
         fields["linux_service"] = m_svc.group(1)
@@ -615,19 +627,30 @@ st.caption(
 uploaded = st.file_uploader("Upload raw CSV", type=["csv"])
 if uploaded:
     df_in = read_csv_safely(uploaded)
+    headerless = looks_like_headerless_csv(df_in)
+    if headerless:
+        st.warning(
+            "This CSV appears to have no header row, so row 1 is being used as the column name. "
+            "It will still parse—the first row is just preserved in the selector label."
+        )
+
     default_raw = detect_raw_column(df_in)
+    cols = list(df_in.columns)
 
     c1, c2, c3 = st.columns([2, 2, 1])
     with c1:
         raw_col = st.selectbox(
             "Raw payload column",
-            list(df_in.columns),
-            index=list(df_in.columns).index(default_raw),
+            cols,
+            index=cols.index(default_raw),
+            format_func=format_col_label,
         )
     with c2:
+        hint_opts = ["<None>"] + cols
         hint_col = st.selectbox(
             "Optional source_type / log_source hint column",
-            ["<None>"] + list(df_in.columns),
+            hint_opts,
+            format_func=lambda c: c if c == "<None>" else format_col_label(c),
         )
     with c3:
         include_raw = st.checkbox("Include raw_data on every row", value=True)
@@ -637,10 +660,16 @@ if uploaded:
         norm_rows: list[dict] = []
         counts = Counter()
 
-        for idx, r in df_in.iterrows():
-            raw_val = r[raw_col]
-            raw_str = "" if raw_val is None else str(raw_val)
+        # If headerless, include the column name itself as row 1 so no event is lost
+        rows_to_parse = []
+        if headerless:
+            rows_to_parse.append((raw_col, ""))
+        for _, r in df_in.iterrows():
             hint = str(r[hint_col]) if hint_col != "<None>" else ""
+            rows_to_parse.append((r[raw_col], hint))
+
+        for idx, (raw_val, hint) in enumerate(rows_to_parse):
+            raw_str = "" if raw_val is None else str(raw_val)
             src, norm, detail = parse_event(raw_val, source_hint=hint)
 
             base_norm = {"row_num": idx + 1, "detected_log_source": src, **norm}
@@ -665,7 +694,6 @@ if uploaded:
 
         norm_df = pd.DataFrame(norm_rows)
 
-        # ZIP of per-source CSVs + Normalized_Summary.csv
         zip_buf = io.BytesIO()
         with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr(
@@ -680,7 +708,6 @@ if uploaded:
                 )
         zip_buf.seek(0)
 
-        # Multi-sheet Excel workbook
         xlsx_buf = io.BytesIO()
         used_sheets: set[str] = set()
         with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
