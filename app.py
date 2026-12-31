@@ -33,7 +33,11 @@ SYSLOG_STD_RE = re.compile(
 )
 SYSLOG_PRI_RE = re.compile(r"^(<\d+>)(.*)$", re.DOTALL)
 LEEF_HDR_RE = re.compile(
-    r"^LEEF:([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|(.*)$",
+    r"^(?:[A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)?:\s*)?LEEF:([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]*)\|?(.*)$",
+    re.DOTALL,
+)
+NGINX_ERR_RE = re.compile(
+    r"(?:nginx:\s*)?\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+\[(error|warn|info|crit|alert|emerg)\]\s+(\d+#\d+):\s+(?:\*(\d+)\s+)?(.*)$",
     re.DOTALL,
 )
 KV_SPACE_RE = re.compile(r'([A-Za-z0-9_.-]+)=("(?:[^"\\]|\\.)*"|\S*)')
@@ -95,11 +99,12 @@ FIELD_ALIASES = {
     "timestamp": [
         "timestamp", "@timestamp", "time", "date-time", "eventtime",
         "utc_time", "created_at", "syslog_timestamp", "devtime",
+        "data_timestamp",
     ],
     "host": [
         "host", "hostname", "computer", "computername", "devname",
         "device_name", "agent_hostname", "endpoint_name", "syslog_host",
-        "server-hostname",
+        "server-hostname", "data_host", "data_listenername",
     ],
     "user": [
         "user", "username", "user_name", "account_name", "actor",
@@ -108,15 +113,15 @@ FIELD_ALIASES = {
     ],
     "src_ip": [
         "src_ip", "srcip", "source_ip", "client_ip", "clientip", "src",
-        "c-ip", "ip_address", "remote_ip", "client-ip",
+        "c-ip", "ip_address", "remote_ip", "client-ip", "data_clientaddr",
     ],
     "dst_ip": [
         "dst_ip", "dstip", "dest_ip", "destination_ip", "server-ip",
-        "dst", "target_ip", "remote_addr",
+        "dst", "target_ip", "remote_addr", "data_backendaddr",
     ],
     "process": [
         "process", "process_name", "image", "source_image", "app_name",
-        "executable", "processpath",
+        "executable", "processpath", "leef_product",
     ],
     "parent_process": [
         "parent_process", "parent_image", "parentprocessname",
@@ -130,18 +135,22 @@ FIELD_ALIASES = {
     ],
     "action": [
         "action", "verdict", "disposition", "decision", "event-id",
-        "event_id", "event_action", "result", "status",
+        "event_id", "event_action", "result", "status", "leef_event_id",
+        "data_lbstatuscode", "data_backendstatuscode",
     ],
     "severity": [
         "severity", "level", "risk_level", "priority", "criticality",
+        "nginx_level",
     ],
     "rule_or_event": [
         "rule_name", "rulename", "rule_id", "signature", "detection_name",
         "eventid", "eventtype", "policy_name", "operation", "source",
+        "type", "data_routingrulesmatchedrule",
     ],
     "url_or_domain_or_subj": [
-        "url", "request_url", "requesturl", "uri", "qname", "domain",
-        "r-dns", "message-subject", "message_subject", "subject",
+        "url", "request_url", "requesturl", "uri", "uri_path", "request",
+        "qname", "domain", "r-dns", "message-subject", "message_subject",
+        "subject", "data_request",
     ],
     "file_or_object": [
         "file_name", "filename", "file_path", "filepath", "target_filename",
@@ -150,6 +159,8 @@ FIELD_ALIASES = {
     "indicator": [
         "sha256", "file_hash", "md5", "hashes", "ipaddr",
         "sender-address", "sender_address", "cve", "ioc",
+        "http_user_agent", "http_x_forwarded_for", "data_useragent",
+        "data_requestid",
     ],
 }
 
@@ -177,7 +188,9 @@ def read_csv_safely(uploaded_file) -> pd.DataFrame:
                 )
             except Exception:
                 continue
-    return pd.DataFrame({"raw_event": raw_bytes.decode("latin-1", errors="replace").splitlines()})
+    return pd.DataFrame(
+        {"raw_event": raw_bytes.decode("latin-1", errors="replace").splitlines()}
+    )
 
 
 def detect_raw_column(df: pd.DataFrame) -> str:
@@ -366,9 +379,12 @@ def extract_exchange_details(d: dict) -> dict:
 
 def classify_and_normalize_flat(flat: dict, source_hint: str, raw_text: str) -> tuple[str, dict, dict]:
     flat_lower = {str(k).lower(): v for k, v in flat.items()}
-    blob = (source_hint + " " + " ".join(f"{k}={v}" for k, v in list(flat_lower.items())[:60])).lower()
+    blob = (source_hint + " " + " ".join(f"{k}={v}" for k, v in list(flat_lower.items())[:80])).lower()
 
-    if any(t in blob for t in ["dlp", "data_loss", "classification", "quarantine", "match_count", "sensitive_type"]):
+    # OCI / Oracle Cloud WAF & Load Balancer logs
+    if "oraclecloud" in blob or "oracle_compartmentid" in flat_lower or "data_lbstatuscode" in flat_lower or "waf" in blob and "oracle" in blob:
+        src = "OCI_WAF_LB"
+    elif any(t in blob for t in ["dlp", "data_loss", "classification", "quarantine", "match_count", "sensitive_type"]):
         src = "DLP"
     elif any(t in blob for t in ["crowdstrike", "falcon", "cortex", "xdr", "sentinelone", "defender_edr", "detectname", "mitre"]):
         src = "EDR"
@@ -378,6 +394,8 @@ def classify_and_normalize_flat(flat: dict, source_hint: str, raw_text: str) -> 
         src = "VPN_NAC"
     elif any(t in blob for t in ["cyberark", "beyondtrust", "pam", "vault", "privileged"]):
         src = "PAM"
+    elif any(t in blob for t in ["nginx", "uri_path", "request_time", "upstream_response_time"]):
+        src = "Nginx_Access"
     elif any(t in blob for t in ["waf", "imperva", "incapsula", "modsecurity", "requesturl", "ruleid"]):
         src = "WAF"
     elif any(t in blob for t in ["proxy", "zscaler", "bluecoat", "squid", "r-dns", "cs-uri"]):
@@ -391,6 +409,13 @@ def classify_and_normalize_flat(flat: dict, source_hint: str, raw_text: str) -> 
         src = "JSON_or_KV"
 
     norm = {col: first_present(flat_lower, aliases) for col, aliases in FIELD_ALIASES.items()}
+
+    # Strip port from OCI clientAddr / backendAddr when populating src_ip / dst_ip
+    for ip_key in ("src_ip", "dst_ip"):
+        val = norm.get(ip_key)
+        if isinstance(val, str) and ":" in val and val.count(":") == 1:
+            norm[ip_key] = val.split(":", 1)[0]
+
     iocs = extract_iocs(raw_text)
     if not norm.get("indicator"):
         norm["indicator"] = (
@@ -410,7 +435,7 @@ def parse_event(raw_val, source_hint: str = "") -> tuple[str, dict, dict]:
     fields: dict = {}
     body = s
 
-    # 1. JSON logs
+    # 1. JSON logs (OCI WAF / LB, EDR, DLP, Cloud/Entra, etc.)
     if s.startswith("{") and s.endswith("}"):
         try:
             obj = json.loads(s)
@@ -432,14 +457,40 @@ def parse_event(raw_val, source_hint: str = "") -> tuple[str, dict, dict]:
             fields["syslog_priority"] = m_pri.group(1)
             body = m_pri.group(2).strip()
 
-    # LEEF header check
+    # LEEF header check (supports optional prefix like "nginxext online_access: LEEF:...")
     m_leef = LEEF_HDR_RE.match(body)
     if m_leef:
         fields["leef_version"] = m_leef.group(1)
         fields["leef_vendor"] = m_leef.group(2)
         fields["leef_product"] = m_leef.group(3)
-        fields["leef_event_id"] = m_leef.group(4)
-        body = m_leef.group(5)
+        fields["leef_product_version"] = m_leef.group(4)
+        fields["leef_event_id"] = m_leef.group(5)
+        body = m_leef.group(6)
+
+    # Nginx error/connection log check
+    m_ng_err = NGINX_ERR_RE.search(body)
+    if m_ng_err:
+        fields["nginx_level"] = m_ng_err.group(1)
+        fields["nginx_pid_tid"] = m_ng_err.group(2)
+        if m_ng_err.group(3):
+            fields["nginx_conn_id"] = m_ng_err.group(3)
+        msg = m_ng_err.group(4).strip()
+        fields["nginx_message"] = msg
+        ip_m = re.search(r"\bclient\s+(\d{1,3}(?:\.\d{1,3}){3})\b", msg)
+        if ip_m:
+            fields["nginx_client_ip"] = ip_m.group(1)
+        iocs = extract_iocs(s)
+        fields.update(iocs)
+        norm = {
+            "timestamp": fields.get("syslog_timestamp"),
+            "host": fields.get("syslog_host"),
+            "src_ip": fields.get("nginx_client_ip"),
+            "process": "nginx",
+            "severity": fields.get("nginx_level"),
+            "url_or_domain_or_subj": msg[:500],
+            "indicator": iocs.get("ioc_ips"),
+        }
+        return "Nginx_Error", norm, fields
 
     # 2. Delimiter-aware KV parsing (Tab / Pipe / Comma / Space)
     kv_fields = parse_kv_tokens(body)
@@ -558,7 +609,7 @@ def cap_excel_cells(df: pd.DataFrame) -> pd.DataFrame:
 st.title("🛡️ Universal SOC Multi-Source Log Parser")
 st.caption(
     "Parses CSVs with raw QRadar/LEEF payloads (tab, pipe, comma, space, JSON, syslog) "
-    "across Exchange, Windows/Sysmon, EDR, DLP, WAF, Proxy, Firewall, IAM, VPN, PAM, and Linux."
+    "across Nginx, OCI WAF/LB, Exchange, Windows/Sysmon, EDR, DLP, WAF, Proxy, Firewall, IAM, VPN, PAM, and Linux."
 )
 
 uploaded = st.file_uploader("Upload raw CSV", type=["csv"])
